@@ -2,12 +2,12 @@
 """
 Tests for the Sonarr and Radarr SignalR clients and the event pipeline in app/signalr_client.py.
 
-Importing the module starts two consumer threads over module-level deques. The fixtures swap
-those deques and the last-event globals for fresh ones, so the threads cannot drain what a test
+Importing the module starts two consumer threads over module-level queues. The fixtures swap
+those queues and the last-event globals for fresh ones, so the threads cannot drain what a test
 queued. Connections are mocks, and sleep is patched so reconnect loops finish immediately.
 """
 import json
-from collections import deque
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -42,7 +42,7 @@ def sr_settings(monkeypatch):
 
 @pytest.fixture
 def fresh_queues(monkeypatch):
-    sonarr_queue, radarr_queue = deque(), deque()
+    sonarr_queue, radarr_queue = sr._EventQueue(), sr._EventQueue()
     monkeypatch.setattr(sr, "sonarr_queue", sonarr_queue)
     monkeypatch.setattr(sr, "radarr_queue", radarr_queue)
     monkeypatch.setattr(sr, "last_series_event_data", None)
@@ -171,7 +171,7 @@ def test_exception_handler_clears_queue_and_restarts(client_cls, name, job_id, l
     with mock.patch.object(client, "restart") as restart:
         client.exception_handler()
 
-    assert len(queue) == 0
+    assert queue.snapshot() == []
     assert client.connected is False
     restart.assert_called_once()
 
@@ -369,6 +369,54 @@ def test_legacy_stop_marks_client_disconnected(sr_settings, legacy_connection):
     assert client.connected is False
 
 
+def test_event_queue_discards_pending_events_on_disconnect():
+    queue = sr._EventQueue()
+    queue.append("stale")
+    queue.clear()
+    queue.append("series")
+    queue.append("episode")
+    assert queue.get() == "series"
+    assert queue.get() == "episode"
+
+
+class _ObservedQueue(sr._EventQueue):
+    """Records when a consumer enters the public blocking get()."""
+
+    def __init__(self):
+        super().__init__()
+        self.get_entered = threading.Event()
+
+    def get(self):
+        self.get_entered.set()
+        return super().get()
+
+
+def test_idle_consumer_wakes_on_append(monkeypatch):
+    queue = _ObservedQueue()
+    dispatched = []
+    dispatched_event = threading.Event()
+
+    def dispatch(data):
+        if data == "stop":
+            raise SystemExit
+        dispatched.append(data)
+        dispatched_event.set()
+
+    monkeypatch.setattr(sr, "dispatcher", dispatch)
+    monkeypatch.setattr(sr, "sleep", mock.Mock())
+    worker = threading.Thread(target=sr.consume_queue, args=(queue,), daemon=True)
+    worker.start()
+    assert queue.get_entered.wait(2)
+    sr.sleep.assert_not_called()
+    queue.append("movie")
+    assert dispatched_event.wait(2)
+    queue.append("stop")
+    worker.join(2)
+    assert not worker.is_alive()
+    assert dispatched == ["movie"]
+    sr.sleep.assert_called_once_with(0.1)
+
+
 # feed_queue and filter_nested_dict
 
 @pytest.fixture
@@ -380,7 +428,7 @@ def series_event():
 def test_feed_queue_unwraps_single_item_list(fresh_queues, series_event):
     sr.feed_queue([series_event])
 
-    assert len(fresh_queues.sonarr) == 1
+    assert len(fresh_queues.sonarr.snapshot()) == 1
 
 
 def test_feed_queue_routes_series_and_episodes_to_sonarr_and_movies_to_radarr(fresh_queues):
@@ -388,15 +436,15 @@ def test_feed_queue_routes_series_and_episodes_to_sonarr_and_movies_to_radarr(fr
     sr.feed_queue({"name": "episode", "body": {"resource": {"id": 2}}})
     sr.feed_queue({"name": "movie", "body": {"resource": {"id": 3}}})
 
-    assert [item["name"] for item in fresh_queues.sonarr] == ["series", "episode"]
-    assert [item["name"] for item in fresh_queues.radarr] == ["movie"]
+    assert [item["name"] for item in fresh_queues.sonarr.snapshot()] == ["series", "episode"]
+    assert [item["name"] for item in fresh_queues.radarr.snapshot()] == ["movie"]
 
 
 def test_feed_queue_ignores_unknown_topics(fresh_queues):
     sr.feed_queue({"name": "health", "body": {}})
 
-    assert len(fresh_queues.sonarr) == 0
-    assert len(fresh_queues.radarr) == 0
+    assert fresh_queues.sonarr.snapshot() == []
+    assert fresh_queues.radarr.snapshot() == []
 
 
 def test_feed_queue_drops_consecutive_duplicates(fresh_queues):
@@ -406,13 +454,13 @@ def test_feed_queue_drops_consecutive_duplicates(fresh_queues):
     sr.feed_queue(dict(event))
     sr.feed_queue({"name": "movie", "body": {"resource": {"id": 4}}})
 
-    assert len(fresh_queues.radarr) == 2
+    assert len(fresh_queues.radarr.snapshot()) == 2
 
 
 def test_feed_queue_strips_statistics_before_queueing(fresh_queues, series_event):
     sr.feed_queue(series_event)
 
-    queued = fresh_queues.sonarr[0]
+    queued = fresh_queues.sonarr.snapshot()[0]
     assert "statistics" not in queued["body"]["resource"]
 
 
