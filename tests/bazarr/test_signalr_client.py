@@ -16,6 +16,7 @@ import requests
 from requests.exceptions import ConnectionError
 
 from app import signalr_client as sr
+from signalrcore.hub.errors import HubError, UnAuthorizedHubError
 from signalrcore.transport.websockets import websocket_transport as wt
 
 
@@ -105,6 +106,47 @@ def test_start_retries_connection_errors_until_connected(client_cls, name, job_i
 
     assert connection.start.call_count == 3
     assert sleep.call_args_list == [mock.call(5), mock.call(5)]
+
+
+@pytest.mark.parametrize("client_cls, name, job_id, live_flag", CLIENTS)
+def test_start_retries_hub_errors_until_connected(client_cls, name, job_id, live_flag,
+                                                   sr_settings, monkeypatch):
+    connection = _connection()
+    attempts = []
+
+    def start():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise HubError("hub failure")
+        connection.transport.state.value = 1
+
+    connection.start.side_effect = start
+    monkeypatch.setattr(sr, "HubConnectionBuilder", lambda: _builder(connection))
+
+    client = client_cls()
+    with mock.patch.object(sr.time, "sleep") as sleep:
+        client.start()
+
+    assert connection.start.call_count == 3
+    assert sleep.call_args_list == [mock.call(5), mock.call(5)]
+
+
+@pytest.mark.parametrize("client_cls, name, job_id, live_flag", CLIENTS)
+def test_start_stops_retrying_when_api_key_is_rejected(client_cls, name, job_id, live_flag,
+                                                        sr_settings, monkeypatch):
+    connection = _connection()
+    connection.start.side_effect = UnAuthorizedHubError()
+    monkeypatch.setattr(sr, "HubConnectionBuilder", lambda: _builder(connection))
+
+    client = client_cls()
+    with mock.patch.object(sr.time, "sleep") as sleep, mock.patch.object(sr.logging, "error") as log_error:
+        client.start()
+
+    assert connection.start.call_count == 1
+    sleep.assert_not_called()
+    log_error.assert_called_once()
+    assert "API key was rejected" in log_error.call_args.args[0]
+    assert client.connected is False
 
 
 @pytest.mark.parametrize("client_cls, name, job_id, live_flag", CLIENTS)

@@ -9,6 +9,7 @@ from urllib.parse import quote
 from requests import Session
 from signalr import Connection
 from requests.exceptions import ConnectionError
+from signalrcore.hub.errors import HubError, UnAuthorizedHubError
 from signalrcore.hub_connection_builder import HubConnectionBuilder
 from collections import deque
 from time import sleep
@@ -162,7 +163,13 @@ class SonarrSignalrClient:
         while self.connection.transport.state.value not in [0, 1, 2]:
             try:
                 self.connection.start()
-            except ConnectionError:
+            except UnAuthorizedHubError:
+                # Retrying with a rejected API key would fail forever. Saving the Sonarr settings or restarting
+                # Bazarr starts the client again.
+                logging.error('BAZARR cannot connect to Sonarr SignalR feed because the API key was rejected. Fix '
+                              'the Sonarr API key in settings or restart Bazarr to try again.')
+                break
+            except (ConnectionError, HubError):
                 time.sleep(5)
 
     def stop(self):
@@ -239,7 +246,13 @@ class RadarrSignalrClient:
         while self.connection.transport.state.value not in [0, 1, 2]:
             try:
                 self.connection.start()
-            except ConnectionError:
+            except UnAuthorizedHubError:
+                # Retrying with a rejected API key would fail forever. Saving the Radarr settings or restarting
+                # Bazarr starts the client again.
+                logging.error('BAZARR cannot connect to Radarr SignalR feed because the API key was rejected. Fix '
+                              'the Radarr API key in settings or restart Bazarr to try again.')
+                break
+            except (ConnectionError, HubError):
                 time.sleep(5)
 
     def stop(self):
