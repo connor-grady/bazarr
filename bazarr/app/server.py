@@ -97,20 +97,50 @@ class Server:
         except Exception:
             pass
 
-    def close_all(self):
+    def close_all(self) -> None:
+        """
+        Close the database and the webserver before the process exits.
+
+        Each step is guarded so a failure never prevents the caller from exiting or restarting. Closing the database
+        can raise ``IllegalStateChangeError`` when another thread is in the middle of a query, since
+        ``close_all_sessions()`` also closes sessions owned by other threads.
+
+        :return: None
+        """
         print("Closing database...")
-        close_database()
+        try:
+            close_database()
+        except Exception:
+            logging.exception("BAZARR unable to close the database cleanly, continuing anyway.")
         if self.server:
             print("Closing webserver...")
-            self.server.close()
+            try:
+                self.server.close()
+            except Exception:
+                logging.exception("BAZARR unable to close the webserver cleanly, continuing anyway.")
 
-    def shutdown(self, status=EXIT_NORMAL):
-        self.close_all()
-        stop_bazarr(status)
+    def shutdown(self, status: int = EXIT_NORMAL) -> None:
+        """
+        Close resources and stop Bazarr with the given exit status, even if closing resources fails.
 
-    def restart(self):
-        self.close_all()
-        restart_bazarr()
+        :param status: Exit status code passed to ``stop_bazarr``.
+        :return: None; the process is terminated.
+        """
+        try:
+            self.close_all()
+        finally:
+            stop_bazarr(status)
+
+    def restart(self) -> None:
+        """
+        Close resources and restart Bazarr, even if closing resources fails.
+
+        :return: None; the process is terminated and restarted by the launcher.
+        """
+        try:
+            self.close_all()
+        finally:
+            restart_bazarr()
 
 
 webserver = Server()
